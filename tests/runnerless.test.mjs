@@ -11,37 +11,58 @@ const source = stripTypeScriptTypes(readFileSync(new URL("../.runnerless-ci.ts",
   .replace(/^export /gm, "");
 const pull = { number: 54, state: "open" };
 
-class Value {
-  constructor(json = "null") { this.value = JSON.parse(json); this.json = json; }
-  get(key) { return new Value(JSON.stringify(this.value?.[key] ?? null)); }
-  isNull() { return this.value === null; }
-  integer() { return this.value; }
-  string() { return this.value; }
+class Delivery {
+  constructor(raw) {
+    this.event = typeof raw.event === "string" ? raw.event : "";
+    this.action = typeof raw.action === "string" ? raw.action : "";
+    this.headRef = typeof raw.headRef === "string" ? raw.headRef : "";
+    this.pullNumber = raw.pullNumber == null ? 0 : raw.pullNumber;
+    this.workflowPath = typeof raw.workflowPath === "string" ? raw.workflowPath : "";
+    this.conclusion = typeof raw.conclusion === "string" ? raw.conclusion : "";
+  }
+  isPullRequest() { return this.pullNumber !== 0; }
+  isCompletion() { return this.event === "runnerless_completion"; }
+  workflowRunSucceeded(workflowPath) {
+    return this.event === "workflow_run" && this.action === "completed"
+      && this.workflowPath === workflowPath && this.conclusion === "success";
+  }
 }
 
 function execute({ event = "status", state = "open", number = pull.number } = {}) {
   const reports = [];
   let validations = 0, recipes = 0;
-  class Spec {
-    file() { return this; }
-    releasePlease() { return this; }
-    publishArtifacts() { return this; }
-    run() { recipes++; }
-  }
+  const handlers = [];
+  const wf = {
+    titlePolicy() { return this; },
+    use(recipe) { recipe.apply(this); return this; },
+    on(_id, events, fn) { handlers.push({ events: [...events], fn }); return this; },
+    configure() {},
+    run() {
+      recipes++;
+      const delivery = new Delivery({ event, pullNumber: number });
+      for (const h of handlers) {
+        if (h.events.includes(delivery.event)) h.fn(delivery);
+      }
+    },
+  };
+  const noopRecipe = () => ({ apply() {} });
   const context = createContext({
-    Value, F64: { parseFloat }, isFinite,
-    ArtifactSpec: Spec, ArtifactStatus: Spec,
-    ArtifactComment: { generated() { return {}; } },
-    OperationRef: Spec,
-    workflow: () => new Spec(),
-    event: { isMerge: () => false, details: () => new Value(JSON.stringify({ event, pullNumber: number, fullName: "no-std-rs/git-zero" })) },
+    BadgeSize: { Medium: "medium" },
+    BadgeSource: { SlowestJob: "slowest-job" },
+    badge: noopRecipe,
+    release: { please: noopRecipe },
+    workflow: () => wf,
+    operation: key => ({ key, dependencies: [], after() { return this; } }),
+    RegistryPublishRequest: class { add() { return this; } },
     pulls: { get: () => ({ ...pull, state }) },
     policies: { validate() { validations++; } },
     checks: { report(name, passed, summary) { reports.push({ name, passed, summary }); } },
-    jobs: { lookup: () => ({ ok: false }) },
+    jobs: { find: () => ({ found: false, status: "", succeeded: () => false, error: () => "", describe: () => "" }) },
+    packages: { releasePublished: () => false, crates() {} },
+    repo: { readText: () => "" },
   });
   runInContext(source, context);
-  runInContext("run()", context);
+  runInContext("configure(); run()", context);
   return { reports, validations, recipes };
 }
 
